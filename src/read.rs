@@ -263,7 +263,7 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                             };
                         }
                         ZST_MARKER => {
-                            item_buffer.truncate(0);
+                            item_buffer.clear();
                             *state = AsyncReadState::ReadingItem { len_read: 0 };
                         }
                         0 => {
