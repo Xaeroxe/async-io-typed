@@ -2,13 +2,13 @@ use crate::{
     ChecksumEnabled, Error, CHECKSUM_DISABLED, CHECKSUM_ENABLED, PROTOCOL_VERSION, U16_MARKER,
     U32_MARKER, U64_MARKER, ZST_MARKER,
 };
-use bincode::Options;
 use futures_core::Stream;
 use futures_io::AsyncRead;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use siphasher::sip::SipHasher;
 use std::hash::Hasher;
+use std::io;
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::pin::Pin;
@@ -146,7 +146,26 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
 
     pub(crate) fn poll_next_impl(
         state: &mut AsyncReadState,
-        mut raw: &mut R,
+        raw: &mut R,
+        item_buffer: &mut Vec<u8>,
+        size_limit: u64,
+        checksum_read_state: &mut ChecksumReadState,
+        cx: &mut Context,
+    ) -> Poll<Option<Result<T, Error>>> {
+        let ret =
+            Self::poll_next_inner(state, raw, item_buffer, size_limit, checksum_read_state, cx);
+        if let Poll::Ready(Some(Err(Error::Io(e)))) = &ret {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                // The peer went away in the middle of a message, nothing more will ever arrive.
+                *state = AsyncReadState::Finished;
+            }
+        }
+        ret
+    }
+
+    fn poll_next_inner(
+        state: &mut AsyncReadState,
+        raw: &mut R,
         item_buffer: &mut Vec<u8>,
         size_limit: u64,
         checksum_read_state: &mut ChecksumReadState,
@@ -159,7 +178,8 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                     version_in_progress_assigned,
                 } => {
                     while *version_in_progress_assigned < size_of::<u64>() {
-                        let len = futures_core::ready!(Pin::new(&mut raw).poll_read(
+                        let len = futures_core::ready!(poll_read_nonempty(
+                            raw,
                             cx,
                             &mut version_in_progress[(*version_in_progress_assigned)..]
                         ))?;
@@ -178,7 +198,7 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                 }
                 AsyncReadState::ReadingChecksumEnabled => {
                     let mut checksum_enabled = [0];
-                    if futures_core::ready!(Pin::new(&mut raw).poll_read(cx, &mut checksum_enabled))?
+                    if futures_core::ready!(poll_read_nonempty(raw, cx, &mut checksum_enabled))?
                         == 1
                     {
                         match checksum_enabled[0] {
@@ -214,7 +234,12 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                 }
                 AsyncReadState::Idle => {
                     let mut buf = [0];
-                    futures_core::ready!(Pin::new(&mut raw).poll_read(cx, &mut buf))?;
+                    if futures_core::ready!(Pin::new(&mut *raw).poll_read(cx, &mut buf))? == 0 {
+                        // The peer went away between messages without sending the stream end marker. No message
+                        // was lost, so treat this the same as a clean end of stream.
+                        *state = AsyncReadState::Finished;
+                        return Poll::Ready(None);
+                    }
                     match buf[0] {
                         U16_MARKER => {
                             *state = AsyncReadState::ReadingLen {
@@ -264,7 +289,7 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                         LenReadMode::U32 => &mut buf[accumulated..4],
                         LenReadMode::U64 => &mut buf[accumulated..8],
                     };
-                    let len = futures_core::ready!(Pin::new(&mut raw).poll_read(cx, slice))?;
+                    let len = futures_core::ready!(poll_read_nonempty(raw, cx, slice))?;
                     len_in_progress[accumulated..(accumulated + len)]
                         .copy_from_slice(&slice[..len]);
                     *len_in_progress_assigned += len;
@@ -289,9 +314,11 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                 }
                 AsyncReadState::ReadingItem { ref mut len_read } => {
                     while *len_read < item_buffer.len() {
-                        let len = futures_core::ready!(
-                            Pin::new(&mut raw).poll_read(cx, &mut item_buffer[*len_read..])
-                        )?;
+                        let len = futures_core::ready!(poll_read_nonempty(
+                            raw,
+                            cx,
+                            &mut item_buffer[*len_read..]
+                        ))?;
                         *len_read += len;
                     }
                     if [ChecksumReadState::Yes, ChecksumReadState::Ignore]
@@ -303,11 +330,7 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                         };
                         continue;
                     } else {
-                        let ret = Poll::Ready(Some(
-                            crate::bincode_options(size_limit)
-                                .deserialize(item_buffer)
-                                .map_err(Error::Bincode),
-                        ));
+                        let ret = Poll::Ready(Some(crate::deserialize(item_buffer)));
                         *state = AsyncReadState::Idle;
                         ret
                     }
@@ -317,8 +340,11 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                     checksum_assigned,
                 } => {
                     while *checksum_assigned < size_of::<u64>() {
-                        let len = futures_core::ready!(Pin::new(&mut raw)
-                            .poll_read(cx, &mut checksum_in_progress[(*checksum_assigned)..]))?;
+                        let len = futures_core::ready!(poll_read_nonempty(
+                            raw,
+                            cx,
+                            &mut checksum_in_progress[(*checksum_assigned)..]
+                        ))?;
                         *checksum_assigned += len;
                     }
                     let ret = (*checksum_read_state == ChecksumReadState::Yes)
@@ -335,11 +361,7 @@ impl<R: AsyncRead + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncReadTyp
                             ))
                         })
                         .flatten()
-                        .unwrap_or_else(|| {
-                            crate::bincode_options(size_limit)
-                                .deserialize(item_buffer)
-                                .map_err(Error::Bincode)
-                        });
+                        .unwrap_or_else(|| crate::deserialize(item_buffer));
                     *state = AsyncReadState::Idle;
                     Poll::Ready(Some(ret))
                 }
@@ -354,4 +376,24 @@ pub(crate) enum LenReadMode {
     U16,
     U32,
     U64,
+}
+
+/// Like `poll_read`, but reading zero bytes into a non-empty buffer is reported as an `UnexpectedEof` error.
+///
+/// `poll_read` signals end of file by reading zero bytes. Everywhere except a message boundary that means the peer
+/// went away before finishing what it was sending, and retrying the read would spin forever.
+fn poll_read_nonempty<R: AsyncRead + Unpin>(
+    raw: &mut R,
+    cx: &mut Context,
+    buf: &mut [u8],
+) -> Poll<io::Result<usize>> {
+    let len = futures_core::ready!(Pin::new(raw).poll_read(cx, buf))?;
+    if len == 0 && !buf.is_empty() {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed the connection in the middle of a message",
+        )))
+    } else {
+        Poll::Ready(Ok(len))
+    }
 }

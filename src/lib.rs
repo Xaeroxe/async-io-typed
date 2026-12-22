@@ -16,7 +16,8 @@
 
 use std::io;
 
-use bincode::Options;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,8 @@ pub(crate) const CHECKSUM_ENABLED: u8 = 2;
 pub(crate) const CHECKSUM_DISABLED: u8 = 3;
 
 // Current protocol version. The original implementation had no version number, version 2 is the first version with a version number.
-pub(crate) const PROTOCOL_VERSION: u64 = 2;
+// Version 3 replaced bincode with postbag as the message serialization format.
+pub(crate) const PROTOCOL_VERSION: u64 = 3;
 
 /// Errors that might arise while using a typed stream.
 #[derive(Debug, thiserror::Error)]
@@ -47,9 +49,14 @@ pub enum Error {
     /// Error from `std::io`
     #[error("io error {0}")]
     Io(#[from] io::Error),
-    /// Error from the `bincode` crate
-    #[error("bincode serialization/deserialization error {0}")]
-    Bincode(#[from] bincode::Error),
+    /// Error from the `postbag` crate
+    #[error("postbag serialization/deserialization error {0}")]
+    Postbag(#[from] postbag::Error),
+    /// A received message was successfully deserialized, but did not consume all of the message's bytes.
+    #[error(
+        "received message contained {trailing_bytes} trailing bytes after the deserialized value"
+    )]
+    TrailingBytes { trailing_bytes: usize },
     /// A message was sent that exceeded the configured length limit
     #[error("message sent exceeded configured length limit")]
     SentMessageTooLarge,
@@ -105,12 +112,29 @@ impl From<ChecksumEnabled> for ChecksumReadState {
     }
 }
 
-fn bincode_options(size_limit: u64) -> impl Options {
-    // Two of these are defaults, so you might say this is over specified. I say it's future proof, as
-    // bincode default changes won't introduce accidental breaking changes.
-    bincode::DefaultOptions::new()
-        .with_limit(size_limit)
-        .with_little_endian()
-        .with_varint_encoding()
-        .reject_trailing_bytes()
+/// The postbag configuration used for all messages.
+///
+/// The `Full` variant is used so that struct fields and enum variants can be added, removed, and reordered while
+/// peers running different versions of a program continue to exchange messages. The postbag header is disabled
+/// because each message is already framed by this crate, and the protocol version handshake identifies the format.
+pub(crate) const fn postbag_cfg() -> postbag::cfg::Full {
+    postbag::cfg::Full::new()
+        .with_version(postbag::cfg::Version::Postbag1)
+        .with_header(false)
+}
+
+pub(crate) fn serialize_into<T: Serialize>(buffer: &mut Vec<u8>, item: &T) -> Result<(), Error> {
+    postbag::serialize(postbag_cfg(), buffer, item).map_err(Error::Postbag)
+}
+
+pub(crate) fn deserialize<T: DeserializeOwned>(mut bytes: &[u8]) -> Result<T, Error> {
+    let len = bytes.len();
+    let value = postbag::deserialize_buf_read(postbag_cfg(), &mut bytes, Some(len))?;
+    if bytes.is_empty() {
+        Ok(value)
+    } else {
+        Err(Error::TrailingBytes {
+            trailing_bytes: bytes.len(),
+        })
+    }
 }

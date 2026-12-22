@@ -19,21 +19,30 @@ Version 1 did not send an initial description. All optional features are disable
 **Version 2**
 - `name`: checksum_enabled, `size`: 1 byte, `possible values`: 2 or 3, `notes`: 2 indicates checksums will be sent, 3 indicates checksums will not be sent.
 
+Messages in version 2 are serialized with [`bincode`](https://github.com/bincode-org/bincode) 1.x.
+
+**Version 3**
+
+The initial description is identical to version 2. Messages are serialized with [`postbag`](https://github.com/remoc-rs/postbag) instead of `bincode`.
+
 ***Message stream***
 
 After the initial description, the byte stream is split up into messages. Every message begins with a `length` value. After `length` bytes have
 been read, a new message can begin immediately afterward. This `length` value is the entirety of the header of a
 message. If checksums are enabled, the 8 bytes immediately following the message are the checksum of the message. This checksum is determined by hashing
 the bytes of the message using SipHash 2-4. If checksums are disabled, instead the next message begins immediately. The bytes from the message are then
-deserialized into a Rust type via [`bincode`](https://github.com/bincode-org/bincode), using the following configuration.
+deserialized into a Rust type via [`postbag`](https://github.com/remoc-rs/postbag), using the following configuration.
 
 ```rust,ignore
-bincode::DefaultOptions::new()
-    .with_limit(size_limit)
-    .with_little_endian()
-    .with_varint_encoding()
-    .reject_trailing_bytes()
+postbag::cfg::Full::new()
+    .with_version(postbag::cfg::Version::Postbag1)
+    .with_header(false)
 ```
+
+The `Full` variant of postbag is used, which serializes struct field and enum variant identifiers. This allows fields and
+variants to be added, removed, and reordered while peers running different versions of a program continue to exchange
+messages. The postbag header is omitted, as the protocol version exchanged at the start of the connection already
+identifies the format. A message whose bytes are not entirely consumed by deserialization is rejected.
 
 ### Length encoding
 

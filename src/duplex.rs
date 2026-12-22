@@ -3,7 +3,7 @@ use crate::write::{AsyncWriteState, AsyncWriteTyped, MessageFeatures};
 use crate::{ChecksumEnabled, Error, PROTOCOL_VERSION};
 use futures_core::Stream;
 use futures_io::{AsyncRead, AsyncWrite};
-use futures_util::{Sink, SinkExt};
+use futures_util::Sink;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -11,6 +11,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// A duplex async connection for sending and receiving messages of a particular type.
+///
+/// Call `close().await` (from `futures::SinkExt`) before dropping to make sure every value sent is delivered and the
+/// peer sees a clean end of stream. Dropping it without closing logs an error.
 #[derive(Debug)]
 pub struct DuplexStreamTyped<
     RW: AsyncRead + AsyncWrite + Unpin,
@@ -210,8 +213,13 @@ impl<RW: AsyncRead + AsyncWrite + Unpin, T: Serialize + Unpin + DeserializeOwned
     for DuplexStreamTyped<RW, T>
 {
     fn drop(&mut self) {
-        if self.rw.is_some() {
-            let _ = futures_executor::block_on(SinkExt::close(self));
+        // Closing here would mean blocking on I/O, which can deadlock if the async runtime needs this thread to
+        // make progress on it. So instead, tell the developer they forgot to close.
+        if self.rw.is_some() && !matches!(self.write_state, AsyncWriteState::Closed) {
+            log::error!(
+                "DuplexStreamTyped was dropped without being closed. Values not yet sent are lost, and the peer won't see a \
+                 clean end of stream. Call `.close().await` on it before dropping it."
+            );
         }
     }
 }

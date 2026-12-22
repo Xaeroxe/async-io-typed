@@ -2,9 +2,8 @@ use crate::{
     ChecksumEnabled, Error, CHECKSUM_DISABLED, CHECKSUM_ENABLED, PROTOCOL_VERSION, U16_MARKER,
     U32_MARKER, U64_MARKER, ZST_MARKER,
 };
-use bincode::Options;
 use futures_io::AsyncWrite;
-use futures_util::{Sink, SinkExt};
+use futures_util::Sink;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use siphasher::sip::SipHasher;
@@ -14,7 +13,13 @@ use std::mem::size_of;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+/// The largest length header: a marker byte followed by a `u64`.
+const MAX_HEADER_LEN: usize = 1 + size_of::<u64>();
+
 /// Provides the ability to write `serde` compatible types to any type that implements `futures::io::AsyncWrite`.
+///
+/// Call `close().await` (from `futures::SinkExt`) before dropping to make sure every value sent is delivered and the
+/// peer sees a clean end of stream. Dropping it without closing logs an error.
 #[derive(Debug)]
 pub struct AsyncWriteTyped<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> {
     raw: Option<W>,
@@ -29,7 +34,7 @@ pub(crate) enum AsyncWriteState {
     WritingVersion { version: [u8; 8], len_sent: usize },
     WritingChecksumEnabled,
     Idle,
-    WritingValue { bytes_sent: usize },
+    WritingValue { send_offset: usize },
     Closing,
     Closed,
 }
@@ -148,39 +153,50 @@ impl<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncWriteT
                 }
                 AsyncWriteState::Idle => {
                     if let Some(item) = primed_values.pop_back() {
+                        // The length header has to come before the message, but its size depends on the message's
+                        // length, which postbag can't tell us without serializing. So reserve room for the largest
+                        // possible header, serialize after it, then fill in the header at the end of that room.
                         write_buffer.clear();
-                        let length = crate::bincode_options(size_limit)
-                            .serialized_size(&item)
-                            .map_err(Error::Bincode)?;
+                        write_buffer.resize(MAX_HEADER_LEN, 0);
+                        crate::serialize_into(write_buffer, &item)?;
+                        let length = (write_buffer.len() - MAX_HEADER_LEN) as u64;
                         if length > size_limit {
+                            write_buffer.clear();
                             return Poll::Ready(Err(Error::SentMessageTooLarge));
                         }
-                        if length == 0 {
-                            write_buffer.push(ZST_MARKER);
+                        let mut header = [0u8; MAX_HEADER_LEN];
+                        let header_len = if length == 0 {
+                            header[0] = ZST_MARKER;
+                            1
                         } else if length < U16_MARKER as u64 {
-                            write_buffer.extend((length as u8).to_le_bytes());
+                            header[0] = length as u8;
+                            1
                         } else if length < 2_u64.pow(16) {
-                            write_buffer.push(U16_MARKER);
-                            write_buffer.extend((length as u16).to_le_bytes());
+                            header[0] = U16_MARKER;
+                            header[1..3].copy_from_slice(&(length as u16).to_le_bytes());
+                            3
                         } else if length < 2_u64.pow(32) {
-                            write_buffer.push(U32_MARKER);
-                            write_buffer.extend((length as u32).to_le_bytes());
+                            header[0] = U32_MARKER;
+                            header[1..5].copy_from_slice(&(length as u32).to_le_bytes());
+                            5
                         } else {
-                            write_buffer.push(U64_MARKER);
-                            write_buffer.extend(length.to_le_bytes());
-                        }
-                        // Save the length... of the length value.
-                        let length_length = write_buffer.len();
-                        crate::bincode_options(size_limit)
-                            .serialize_into(&mut *write_buffer, &item)
-                            .map_err(Error::Bincode)?;
+                            header[0] = U64_MARKER;
+                            header[1..9].copy_from_slice(&length.to_le_bytes());
+                            9
+                        };
+                        let header_start = MAX_HEADER_LEN - header_len;
+                        write_buffer[header_start..MAX_HEADER_LEN]
+                            .copy_from_slice(&header[..header_len]);
                         if checksum_enabled {
                             let mut hasher = SipHasher::new();
-                            hasher.write(&write_buffer[length_length..]);
+                            hasher.write(&write_buffer[MAX_HEADER_LEN..]);
                             let checksum = hasher.finish();
                             write_buffer.extend(checksum.to_le_bytes());
                         }
-                        *state = AsyncWriteState::WritingValue { bytes_sent: 0 };
+                        // Skip the unused part of the reserved room.
+                        *state = AsyncWriteState::WritingValue {
+                            send_offset: header_start,
+                        };
                         continue;
                     } else if closing {
                         *state = AsyncWriteState::Closing;
@@ -189,12 +205,12 @@ impl<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> AsyncWriteT
                         Poll::Ready(Ok(Some(())))
                     }
                 }
-                AsyncWriteState::WritingValue { bytes_sent } => {
-                    while *bytes_sent < write_buffer.len() {
+                AsyncWriteState::WritingValue { send_offset } => {
+                    while *send_offset < write_buffer.len() {
                         let len = futures_core::ready!(
-                            Pin::new(&mut *raw).poll_write(cx, &write_buffer[*bytes_sent..])
+                            Pin::new(&mut *raw).poll_write(cx, &write_buffer[*send_offset..])
                         )?;
-                        *bytes_sent += len;
+                        *send_offset += len;
                     }
                     *state = AsyncWriteState::Idle;
                     if primed_values.is_empty() {
@@ -287,9 +303,13 @@ impl<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> Drop
     for AsyncWriteTyped<W, T>
 {
     fn drop(&mut self) {
-        // This will panic if raw was already taken.
-        if self.raw.is_some() {
-            let _ = futures_executor::block_on(SinkExt::close(self));
+        // Closing here would mean blocking on I/O, which can deadlock if the async runtime needs this thread to
+        // make progress on it. So instead, tell the developer they forgot to close.
+        if self.raw.is_some() && !matches!(self.state, AsyncWriteState::Closed) {
+            log::error!(
+                "AsyncWriteTyped was dropped without being closed. Values not yet sent are lost, and the peer won't see a \
+                 clean end of stream. Call `.close().await` on it before dropping it."
+            );
         }
     }
 }

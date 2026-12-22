@@ -24,7 +24,7 @@ use futures_util::{
     io::{AsyncReadExt, AsyncWriteExt},
     Sink,
 };
-use serde::{de::DeserializeOwned, Serialize, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc::{self, Receiver},
@@ -94,13 +94,8 @@ impl AsyncRead for BasicChannelReceiver {
             } else {
                 self.last_received = match self.receiver.poll_recv(cx) {
                     Poll::Ready(Some(v)) => v,
-                    Poll::Ready(None) => {
-                        return if len_written > 0 {
-                            Poll::Ready(Ok(len_written))
-                        } else {
-                            Poll::Pending
-                        }
-                    }
+                    // The sender is gone, report end of file.
+                    Poll::Ready(None) => return Poll::Ready(Ok(len_written)),
                     Poll::Pending => {
                         return if len_written > 0 {
                             Poll::Ready(Ok(len_written))
@@ -355,7 +350,6 @@ async fn basic_channel_test() {
 
 use std::mem;
 
-use bincode::Options;
 use futures_util::{SinkExt, StreamExt};
 use tokio::task::JoinHandle;
 
@@ -393,14 +387,14 @@ fn make_channel<T: DeserializeOwned + Serialize + Unpin>(
 }
 
 // Copy paste of the options from async-io-typed.
-fn bincode_options(size_limit: u64) -> impl Options {
-    // Two of these are defaults, so you might say this is over specified. I say it's future proof, as
-    // bincode default changes won't introduce accidental breaking changes.
-    bincode::DefaultOptions::new()
-        .with_limit(size_limit)
-        .with_little_endian()
-        .with_varint_encoding()
-        .reject_trailing_bytes()
+fn postbag_serialize<T: Serialize>(value: &T) -> Vec<u8> {
+    postbag::to_vec(
+        postbag::cfg::Full::new()
+            .with_version(postbag::cfg::Version::Postbag1)
+            .with_header(false),
+        value,
+    )
+    .unwrap()
 }
 
 fn standard_test_parameter_set() -> impl Iterator<Item = TestParameters> {
@@ -555,7 +549,8 @@ async fn blog_example() {
     // Now that a connection is established, let's resolve our accept future from earlier.
     let (server_stream, _address) = accept_fut.await.unwrap();
     // Wrap the connection in a `DuplexStreamTyped`, with checksums off.
-    let mut server_stream = DuplexStreamTyped::new(server_stream.compat_write(), ChecksumEnabled::No);
+    let mut server_stream =
+        DuplexStreamTyped::new(server_stream.compat_write(), ChecksumEnabled::No);
     // Let's compose the message to send
     let message = MyMessage {
         field_1: true,
@@ -584,8 +579,9 @@ async fn shutdown_after_hello_world() {
         let message = "Hello, world!".as_bytes().to_vec();
         let fut = start_send_helper(server_stream.take().unwrap(), message.clone());
         assert_eq!(client_stream.next().await.unwrap().unwrap(), message);
-        let (server_stream, result) = fut.await.unwrap();
+        let (mut server_stream, result) = fut.await.unwrap();
         result.unwrap();
+        server_stream.close().await.unwrap();
         mem::drop(server_stream);
         let next = client_stream.next().await;
         assert!(next.is_none(), "{next:?} was not none");
@@ -629,9 +625,8 @@ async fn u16_marker_len_message() {
             sender_checksum_enabled,
             receiver_checksum_enabled,
         );
-        let bincode_config = bincode_options(1024);
         let message = (0..248).map(|_| 1).chain(Some(300)).collect::<Vec<_>>();
-        assert_eq!(bincode_config.serialize(&message).unwrap().len(), 252);
+        assert_eq!(postbag_serialize(&message).len(), 252);
         let fut = start_send_helper(server_stream.take().unwrap(), message.clone());
         assert_eq!(client_stream.next().await.unwrap().unwrap(), message);
         fut.await.unwrap().1.unwrap();
@@ -651,9 +646,8 @@ async fn u32_marker_len_message() {
             sender_checksum_enabled,
             receiver_checksum_enabled,
         );
-        let bincode_config = bincode_options(1024);
         let message = (0..249).map(|_| 1).chain(Some(300)).collect::<Vec<_>>();
-        assert_eq!(bincode_config.serialize(&message).unwrap().len(), 253);
+        assert_eq!(postbag_serialize(&message).len(), 253);
         let fut = start_send_helper(server_stream.take().unwrap(), message.clone());
         assert_eq!(client_stream.next().await.unwrap().unwrap(), message);
         fut.await.unwrap().1.unwrap();
@@ -673,9 +667,8 @@ async fn u64_marker_len_message() {
             sender_checksum_enabled,
             receiver_checksum_enabled,
         );
-        let bincode_config = bincode_options(1024);
-        let message = (0..251).map(|_| 240u8).collect::<Vec<_>>();
-        assert_eq!(bincode_config.serialize(&message).unwrap().len(), 254);
+        let message = (0..252).map(|_| 240u8).collect::<Vec<_>>();
+        assert_eq!(postbag_serialize(&message).len(), 254);
         let fut = start_send_helper(server_stream.take().unwrap(), message.clone());
         assert_eq!(client_stream.next().await.unwrap().unwrap(), message);
         fut.await.unwrap().1.unwrap();
@@ -695,9 +688,8 @@ async fn zst_marker_len_message() {
             sender_checksum_enabled,
             receiver_checksum_enabled,
         );
-        let bincode_config = bincode_options(1024);
-        let message = (0u8..252).collect::<Vec<_>>();
-        assert_eq!(bincode_config.serialize(&message).unwrap().len(), 255);
+        let message = (0u8..253).collect::<Vec<_>>();
+        assert_eq!(postbag_serialize(&message).len(), 255);
         let fut = start_send_helper(server_stream.take().unwrap(), message.clone());
         assert_eq!(client_stream.next().await.unwrap().unwrap(), message);
         fut.await.unwrap().1.unwrap();
@@ -865,4 +857,61 @@ async fn u64_len_messages() {
             result.unwrap();
         }
     }
+}
+
+/// Runs `f` on its own thread and its own runtime, failing if it doesn't finish in time. A plain timeout can't catch a
+/// future that spins or blocks inside `poll`, since it never yields to let the timer run.
+fn run_with_deadline<F: std::future::Future<Output = ()> + Send + 'static>(f: F) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f);
+        let _ = tx.send(());
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("hung past the deadline"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("test thread panicked"),
+    }
+}
+
+/// Bytes a writer would send for one message, without the stream end marker.
+async fn encoded_stream(message: &[u8], checksum_enabled: ChecksumEnabled) -> Vec<u8> {
+    let mut writer =
+        AsyncWriteTyped::new(futures_util::io::Cursor::new(Vec::new()), checksum_enabled);
+    writer.send(message.to_vec()).await.unwrap();
+    writer.into_inner().into_inner()
+}
+
+#[test]
+fn peer_disconnects_at_every_byte_offset() {
+    run_with_deadline(async {
+        // Long enough to use the u16 length marker, so a cut can land inside the length too.
+        let message = (0..300).map(|i| i as u8).collect::<Vec<u8>>();
+        for checksum_enabled in [ChecksumEnabled::Yes, ChecksumEnabled::No] {
+            let full = encoded_stream(&message, checksum_enabled).await;
+            // Protocol version plus the checksum enabled byte.
+            let handshake_len = size_of::<u64>() + 1;
+            for cut in 0..=full.len() {
+                let mut reader = AsyncReadTyped::<_, Vec<u8>>::new(
+                    futures_util::io::Cursor::new(full[..cut].to_vec()),
+                    checksum_enabled,
+                );
+                if cut == full.len() {
+                    assert_eq!(reader.next().await.unwrap().unwrap(), message);
+                } else if cut != handshake_len {
+                    match reader.next().await {
+                        Some(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                        other => panic!("cut at {cut}: expected UnexpectedEof, got {other:?}"),
+                    }
+                }
+                // A disconnect between messages is a clean end, and after an error the stream stays ended.
+                assert!(reader.next().await.is_none(), "cut at {cut}");
+                assert!(reader.next().await.is_none(), "cut at {cut}");
+            }
+        }
+    });
 }
