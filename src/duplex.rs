@@ -191,7 +191,7 @@ impl<RW: AsyncRead + AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin
             ..
         } = *self.as_mut();
         let rw = rw.as_mut().expect("infallible");
-        match futures_core::ready!(AsyncWriteTyped::maybe_send(
+        let r = futures_core::ready!(AsyncWriteTyped::maybe_send(
             rw,
             write_state,
             write_buffer,
@@ -199,12 +199,17 @@ impl<RW: AsyncRead + AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin
             *message_features,
             cx,
             true,
-        ))? {
-            Some(()) => {
+        ));
+        match r {
+            Ok(Some(())) => {
                 // Send successful, poll_close now
                 Pin::new(rw).poll_close(cx).map(|r| r.map_err(Error::Io))
             }
-            None => Poll::Ready(Ok(())),
+            Ok(None) => Poll::Ready(Ok(())),
+            Err(e) => {
+                *write_state = AsyncWriteState::Closed;
+                Poll::Ready(Err(e))
+            }
         }
     }
 }

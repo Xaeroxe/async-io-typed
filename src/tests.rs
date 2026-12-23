@@ -915,3 +915,96 @@ fn peer_disconnects_at_every_byte_offset() {
         }
     });
 }
+
+thread_local! {
+    static ERRORS_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts errors logged on each thread, so a test can check what it logged while other tests run in parallel.
+struct ErrorCounter;
+
+impl log::Log for ErrorCounter {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Error
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            ERRORS_LOGGED.with(|c| c.set(c.get() + 1));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Errors logged on this thread so far.
+fn errors_logged() -> usize {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&ErrorCounter).unwrap();
+        log::set_max_level(log::LevelFilter::Error);
+    });
+    ERRORS_LOGGED.with(|c| c.get())
+}
+
+#[tokio::test]
+async fn close_after_peer_hung_up_does_not_log_drop_error() {
+    let (sender, receiver) = basic_channel(usize::MAX);
+    drop(receiver);
+    let mut writer = AsyncWriteTyped::<_, Vec<u8>>::new(sender, ChecksumEnabled::Yes);
+    let before = errors_logged();
+    match writer.close().await {
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+        other => panic!("expected ConnectionAborted, got {other:?}"),
+    }
+    // The writer was closed, it just couldn't reach the peer, so dropping it isn't a mistake worth logging.
+    drop(writer);
+    assert_eq!(errors_logged(), before);
+}
+
+/// A connection whose peer is gone: reads hit end of file and writes fail.
+struct HungUpPeer;
+
+impl AsyncRead for HungUpPeer {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut [u8],
+    ) -> Poll<futures_io::Result<usize>> {
+        Poll::Ready(Ok(0))
+    }
+}
+
+impl AsyncWrite for HungUpPeer {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<futures_io::Result<usize>> {
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "remote hung up",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<futures_io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<futures_io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn duplex_close_after_peer_hung_up_does_not_log_drop_error() {
+    let mut duplex = DuplexStreamTyped::<_, Vec<u8>>::new(HungUpPeer, ChecksumEnabled::Yes);
+    let before = errors_logged();
+    match duplex.close().await {
+        Err(Error::Io(e)) if e.kind() == io::ErrorKind::ConnectionAborted => {}
+        other => panic!("expected ConnectionAborted, got {other:?}"),
+    }
+    // The stream was closed, it just couldn't reach the peer, so dropping it isn't a mistake worth logging.
+    drop(duplex);
+    assert_eq!(errors_logged(), before);
+}

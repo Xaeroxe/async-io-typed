@@ -94,7 +94,7 @@ impl<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> Sink<T>
             ref mut primed_values,
             ref message_features,
         } = *self.as_mut();
-        match futures_core::ready!(Self::maybe_send(
+        let r = futures_core::ready!(Self::maybe_send(
             raw.as_mut().expect("infallible"),
             state,
             write_buffer,
@@ -102,14 +102,19 @@ impl<W: AsyncWrite + Unpin, T: Serialize + DeserializeOwned + Unpin> Sink<T>
             *message_features,
             cx,
             true,
-        ))? {
-            Some(()) => {
+        ));
+        match r {
+            Ok(Some(())) => {
                 // Send successful, poll_close now
                 Pin::new(raw.as_mut().expect("infallible"))
                     .poll_close(cx)
                     .map(|r| r.map_err(Error::Io))
             }
-            None => Poll::Ready(Ok(())),
+            Ok(None) => Poll::Ready(Ok(())),
+            Err(e) => {
+                *state = AsyncWriteState::Closed;
+                Poll::Ready(Err(e))
+            }
         }
     }
 }
